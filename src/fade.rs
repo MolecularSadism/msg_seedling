@@ -66,6 +66,7 @@ impl FadeInAudio {
 /// nothing leaks.
 #[derive(Component, Reflect, Debug, Clone)]
 #[reflect(Component)]
+#[require(BaseVolume)]
 pub struct FadeOutAudio {
     /// Duration of the fade.
     pub duration: Duration,
@@ -112,6 +113,20 @@ impl FadeOutAudio {
             self.elapsed >= self.duration
         } else {
             self.waiting >= self.duration + UNRESOLVED_EFFECTS_GRACE
+        }
+    }
+
+    /// Despawns the faded entity, or lands a kept one on
+    /// [`BaseVolume::SILENT`] and removes this component.
+    fn complete(&self, commands: &mut Commands, entity: Entity, base_volume: &mut BaseVolume) {
+        if self.despawn_on_complete {
+            commands.entity(entity).despawn();
+        } else {
+            // The fade landed the sound on silence deliberately, so silence is
+            // its new baseline: without this the next config change would
+            // recompute the node as `category × 1.0` and bring it back.
+            *base_volume = BaseVolume::SILENT;
+            commands.entity(entity).remove::<FadeOutAudio>();
         }
     }
 }
@@ -179,16 +194,21 @@ fn fade_in_audio_system(
 fn fade_out_audio_system(
     mut commands: Commands,
     time: Res<Time>,
-    mut query: Query<(Entity, &mut FadeOutAudio, Option<&SampleEffects>)>,
+    mut query: Query<(
+        Entity,
+        &mut FadeOutAudio,
+        &mut BaseVolume,
+        Option<&SampleEffects>,
+    )>,
     mut volume_nodes: Query<(&VolumeNode, &mut AudioEvents)>,
 ) {
     let delta = time.delta();
 
-    for (entity, mut fade, effects) in &mut query {
+    for (entity, mut fade, mut base_volume, effects) in &mut query {
         if fade.triggered {
             fade.elapsed += delta;
             if fade.is_complete() {
-                complete_fade_out(&mut commands, entity, &fade);
+                fade.complete(&mut commands, entity, &mut base_volume);
             }
             continue;
         }
@@ -207,28 +227,15 @@ fn fade_out_audio_system(
 
         fade.waiting += delta;
         if fade.is_complete() {
-            complete_fade_out(&mut commands, entity, &fade);
+            fade.complete(&mut commands, entity, &mut base_volume);
         }
-    }
-}
-
-fn complete_fade_out(commands: &mut Commands, entity: Entity, fade: &FadeOutAudio) {
-    if fade.despawn_on_complete {
-        commands.entity(entity).despawn();
-    } else {
-        // The fade landed the sound on silence deliberately, so silence is
-        // its new baseline: without this the next config change would
-        // recompute the node as `category × 1.0` and bring it back.
-        commands
-            .entity(entity)
-            .remove::<FadeOutAudio>()
-            .insert(BaseVolume::SILENT);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy::ecs::schedule::ScheduleBuildSettings;
     use msg_testing::{AppTesting, physics_app};
 
     fn fade_app() -> App {
@@ -318,6 +325,60 @@ mod tests {
             "the fade's landing volume is the sound's new baseline, so a later \
              config change re-derives silence instead of reviving it"
         );
+    }
+
+    #[derive(Component)]
+    struct Emitter;
+
+    /// Despawns every emitter in the frame a fade completes.
+    fn despawn_emitters_as_fades_complete(
+        mut commands: Commands,
+        time: Res<Time>,
+        fades: Query<&FadeOutAudio>,
+        emitters: Query<Entity, With<Emitter>>,
+    ) {
+        let completing = fades.iter().any(|fade| {
+            let mut next = fade.clone();
+            next.waiting += time.delta();
+            next.is_complete()
+        });
+        if completing {
+            for emitter in &emitters {
+                commands.entity(emitter).despawn();
+            }
+        }
+    }
+
+    #[test]
+    fn a_keep_entity_fade_completing_as_its_emitter_despawns_does_not_panic() {
+        let mut app = physics_app();
+        // One command flush for both systems, the emitter's despawn first —
+        // the order a sound's owner dying in the fade's own frame produces.
+        app.edit_schedule(Update, |schedule| {
+            schedule.set_build_settings(ScheduleBuildSettings {
+                auto_insert_apply_deferred: false,
+                ..default()
+            });
+        });
+        app.add_systems(
+            Update,
+            (despawn_emitters_as_fades_complete, fade_out_audio_system).chain(),
+        );
+        let duration = Duration::from_millis(10);
+        let steps = steps_past_grace(&app, duration);
+
+        let emitter = app.world_mut().spawn(Emitter).id();
+        let sound = app
+            .world_mut()
+            .spawn((
+                FadeOutAudio::new(duration).keep_entity(),
+                sample_effects![VolumeNode::from_linear(1.0)],
+                ChildOf(emitter),
+            ))
+            .id();
+
+        app.update_n(steps);
+        assert!(app.world().get_entity(sound).is_err());
     }
 
     #[test]
