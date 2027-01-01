@@ -11,10 +11,12 @@ use std::hint::black_box;
 use bevy::math::Vec2;
 use bevy::prelude::Entity;
 use bevy_seedling::prelude::SpatialBasicNode;
+use bevy_seedling::sample::AudioSample;
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use msg_seedling::attenuation::spatial_gain;
 use msg_seedling::{
-    ActiveField, DuckingEnvelope, SoundDamping, SoundDampingField, VoiceCandidate, rank_voices,
+    ActiveField, DuckingEnvelope, RemainingLoudness, SoundDamping, SoundDampingField,
+    VoiceCandidate, rank_voices,
 };
 
 /// A deterministic spread of fields: centres marching along the x axis, each
@@ -183,6 +185,22 @@ fn bench_rank_voices(c: &mut Criterion) {
     group.finish();
 }
 
+/// Measuring the curve of a three-second stereo sample at 48 kHz: what the
+/// first ranked one-shot of a sample costs, once.
+fn bench_measure_remaining_loudness(c: &mut Criterion) {
+    const RATE: usize = 48_000;
+    let channel: Vec<f32> = (0..3 * RATE)
+        .map(|i| (i as f32 * 0.06).sin() / (1.0 + i as f32 / RATE as f32))
+        .collect();
+    let sample = AudioSample::new(
+        vec![channel.clone(), channel],
+        core::num::NonZeroU32::new(RATE as u32).expect("non-zero"),
+    );
+    c.bench_function("remaining_loudness/measure_3s_stereo", |b| {
+        b.iter(|| RemainingLoudness::measure(black_box(&sample)));
+    });
+}
+
 criterion_group!(
     benches,
     bench_influence,
@@ -192,5 +210,6 @@ criterion_group!(
     bench_duck_tick,
     bench_spatial_gain,
     bench_rank_voices,
+    bench_measure_remaining_loudness,
 );
 criterion_main!(benches);
