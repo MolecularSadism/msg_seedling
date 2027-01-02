@@ -1350,20 +1350,26 @@ fn admit_virtual_sounds<C: AudioCategory>(
     )>,
     parents: Query<Ref<GlobalTransform>>,
     q_listeners: Query<&GlobalTransform, With<SpatialListener2D>>,
+    mut pending: Local<Vec<(Entity, i32, u64)>>,
+    mut live: Local<HashMap<AssetId<AudioSample>, usize>>,
 ) {
-    let mut pending: Vec<(Entity, i32, u64)> = Vec::new();
-    let mut live: HashMap<AssetId<AudioSample>, usize> = HashMap::default();
-    for (entity, sound, _, _, retiring) in &entries {
-        match sound.state.lane {
-            Some(_) if !retiring => *live.entry(sound.handle.id()).or_default() += 1,
-            Some(_) => {}
-            None => pending.push((entity, sound.tier, sound.state.sequence)),
-        }
-    }
+    pending.clear();
+    pending.extend(
+        entries
+            .iter()
+            .filter(|(_, sound, ..)| sound.state.lane.is_none())
+            .map(|(entity, sound, ..)| (entity, sound.tier, sound.state.sequence)),
+    );
     if pending.is_empty() {
         return;
     }
     pending.sort_by(|a, b| b.1.cmp(&a.1).then(a.2.cmp(&b.2)));
+    live.clear();
+    for (_, sound, _, _, retiring) in &entries {
+        if sound.state.lane.is_some() && !retiring {
+            *live.entry(sound.handle.id()).or_default() += 1;
+        }
+    }
 
     let now = time.elapsed();
     let listeners: Vec<Vec2> = q_listeners
@@ -1372,7 +1378,7 @@ fn admit_virtual_sounds<C: AudioCategory>(
         .collect();
     let mut gate = AdmissionGate::new(&mut admission, budget.max_admissions_per_frame, now);
 
-    for (entity, _, _) in pending {
+    for (entity, _, _) in pending.drain(..) {
         let Ok((_, mut sound, transform, child_of, _)) = entries.get_mut(entity) else {
             continue;
         };
@@ -1456,8 +1462,10 @@ pub enum VoiceDecision {
     Hold,
 }
 
-/// Pure ranking decision behind [`VirtualVoiceQueuePlugin`], exposed for
-/// hosts driving their own pools.
+/// Ranks a whole set of voices, keeping its buffers between calls.
+///
+/// The pure decision behind [`VirtualVoiceQueuePlugin`], exposed for hosts
+/// driving their own pools every frame; [`rank_voices`] is the one-off form.
 ///
 /// Entries are ranked by tier, then significance, then newest first. Walking
 /// that order, an entry is *selected* when it is eligible, its significance
@@ -1471,49 +1479,108 @@ pub enum VoiceDecision {
 ///
 /// A demoted voice and its replacement briefly overlap, so the pool behind a
 /// lane needs room for the crossfades in flight on top of the lane's
-/// capacity. Decisions are returned in input order, one per candidate.
+/// capacity.
+#[derive(Clone, Debug)]
+pub struct VoiceRanking<K = AssetId<AudioSample>> {
+    order: Vec<usize>,
+    lane_used: Vec<usize>,
+    key_used: HashMap<K, usize>,
+    decisions: Vec<VoiceDecision>,
+}
+
+impl<K> Default for VoiceRanking<K> {
+    fn default() -> Self {
+        Self {
+            order: Vec::new(),
+            lane_used: Vec::new(),
+            key_used: HashMap::default(),
+            decisions: Vec::new(),
+        }
+    }
+}
+
+impl<K: Eq + Hash + Clone> VoiceRanking<K> {
+    /// Decides every candidate against the lanes' capacities. Decisions are
+    /// in input order, one per candidate.
+    pub fn rank(
+        &mut self,
+        candidates: &[VoiceCandidate<K>],
+        lane_capacity: &[usize],
+    ) -> &[VoiceDecision] {
+        let Self {
+            order,
+            lane_used,
+            key_used,
+            decisions,
+        } = self;
+        order.clear();
+        order.extend(0..candidates.len());
+        // The index keeps full ties in input order without a stable sort's
+        // buffer.
+        order.sort_unstable_by(|&i, &j| {
+            let (a, b) = (&candidates[i], &candidates[j]);
+            b.tier
+                .cmp(&a.tier)
+                .then_with(|| b.significance.total_cmp(&a.significance))
+                .then_with(|| b.sequence.cmp(&a.sequence))
+                .then_with(|| i.cmp(&j))
+        });
+
+        lane_used.clear();
+        lane_used.resize(lane_capacity.len(), 0);
+        key_used.clear();
+        decisions.clear();
+        decisions.resize(candidates.len(), VoiceDecision::Hold);
+        for &i in &*order {
+            let candidate = &candidates[i];
+            let lane_room = lane_capacity
+                .get(candidate.lane)
+                .is_some_and(|&capacity| lane_used[candidate.lane] < capacity);
+            let key_room = candidate
+                .max_audible
+                .is_none_or(|cap| key_used.get(&candidate.key).copied().unwrap_or(0) < cap);
+            // `>` is false for NaN, so a poisoned weight never holds a voice.
+            let selected =
+                candidate.eligible && candidate.significance > 0.0 && lane_room && key_room;
+            if selected {
+                lane_used[candidate.lane] += 1;
+                *key_used.entry(candidate.key.clone()).or_default() += 1;
+            }
+            decisions[i] = match (selected, candidate.audible) {
+                (true, false) => VoiceDecision::Promote,
+                (false, true) => VoiceDecision::Demote,
+                _ => VoiceDecision::Hold,
+            };
+        }
+        decisions
+    }
+}
+
+/// [`VoiceRanking::rank`] with fresh buffers, each decision paired with its
+/// candidate's entity.
 #[must_use]
 pub fn rank_voices<K: Eq + Hash + Clone>(
     candidates: &[VoiceCandidate<K>],
     lane_capacity: &[usize],
 ) -> Vec<(Entity, VoiceDecision)> {
-    let mut order: Vec<usize> = (0..candidates.len()).collect();
-    order.sort_by(|&a, &b| {
-        let (a, b) = (&candidates[a], &candidates[b]);
-        b.tier
-            .cmp(&a.tier)
-            .then_with(|| b.significance.total_cmp(&a.significance))
-            .then_with(|| b.sequence.cmp(&a.sequence))
-    });
-
-    let mut lane_used = vec![0usize; lane_capacity.len()];
-    let mut key_used: HashMap<K, usize> = HashMap::default();
-    let mut decisions = vec![VoiceDecision::Hold; candidates.len()];
-    for &i in &order {
-        let candidate = &candidates[i];
-        let lane_room = lane_capacity
-            .get(candidate.lane)
-            .is_some_and(|&capacity| lane_used[candidate.lane] < capacity);
-        let key_count = key_used.get(&candidate.key).copied().unwrap_or(0);
-        let key_room = candidate.max_audible.is_none_or(|cap| key_count < cap);
-        // `>` is false for NaN, so a poisoned weight never holds a voice.
-        let selected = candidate.eligible && candidate.significance > 0.0 && lane_room && key_room;
-        if selected {
-            lane_used[candidate.lane] += 1;
-            *key_used.entry(candidate.key.clone()).or_default() += 1;
-        }
-        decisions[i] = match (selected, candidate.audible) {
-            (true, false) => VoiceDecision::Promote,
-            (false, true) => VoiceDecision::Demote,
-            _ => VoiceDecision::Hold,
-        };
-    }
-
+    let mut ranking = VoiceRanking::default();
     candidates
         .iter()
-        .zip(decisions)
-        .map(|(candidate, decision)| (candidate.entity, decision))
+        .map(|candidate| candidate.entity)
+        .zip(ranking.rank(candidates, lane_capacity).iter().copied())
         .collect()
+}
+
+/// [`rank_virtual_voices`]' buffers, kept between frames.
+#[derive(Default)]
+struct RankBuffers {
+    ranking: VoiceRanking,
+    candidates: Vec<VoiceCandidate>,
+    /// Target volume of each candidate.
+    targets: Vec<f32>,
+    capacity: Vec<usize>,
+    listeners: Vec<Transform>,
+    listener_points: Vec<Vec2>,
 }
 
 fn rank_virtual_voices<C: AudioCategory>(
@@ -1538,28 +1605,37 @@ fn rank_virtual_voices<C: AudioCategory>(
     parents: Query<Ref<GlobalTransform>>,
     q_listeners: Query<&GlobalTransform, With<SpatialListener2D>>,
     q_fields: Query<(&GlobalTransform, &SoundDampingField)>,
+    mut buffers: Local<RankBuffers>,
 ) {
+    let RankBuffers {
+        ranking,
+        candidates,
+        targets,
+        capacity,
+        listeners,
+        listener_points,
+    } = &mut *buffers;
     let margin = sanitize_margin(budget.displacement_margin);
     let default_scale = default_scale.map_or(Vec3::ONE, |scale| scale.0);
-    let listeners: Vec<Transform> = q_listeners
-        .iter()
-        .map(GlobalTransform::compute_transform)
-        .collect();
-    let listener_points: Vec<Vec2> = listeners
-        .iter()
-        .map(|listener| listener.translation.truncate())
-        .collect();
+    listeners.clear();
+    listeners.extend(q_listeners.iter().map(GlobalTransform::compute_transform));
+    listener_points.clear();
+    listener_points.extend(
+        listeners
+            .iter()
+            .map(|listener| listener.translation.truncate()),
+    );
     let fields: Vec<ActiveField> = q_fields
         .iter()
         .filter(|(_, field)| field.radius > 0.0)
         .map(|(transform, field)| {
             let centre = transform.translation().truncate();
-            ActiveField::new(centre, field, nearest_listener(&listener_points, centre))
+            ActiveField::new(centre, field, nearest_listener(listener_points, centre))
         })
         .collect();
 
-    let mut candidates: Vec<VoiceCandidate> = Vec::new();
-    let mut targets: Vec<f32> = Vec::new();
+    candidates.clear();
+    targets.clear();
     for (entity, sound, audible, transform, child_of, scale, undamped) in &entries {
         let Some(lane) = sound.state.lane.filter(|&lane| lane < router.lanes.len()) else {
             continue;
@@ -1588,7 +1664,7 @@ fn rank_virtual_voices<C: AudioCategory>(
         if let Some(position) = position {
             if let Some(node) = router.lanes[lane].spatial_node() {
                 let scale = scale.map_or(default_scale, |scale| scale.0);
-                if let Some(distance) = nearest_listener_distance(position, &listeners, scale) {
+                if let Some(distance) = nearest_listener_distance(position, listeners, scale) {
                     significance *= spatial_gain(node, distance);
                 }
             }
@@ -1623,13 +1699,15 @@ fn rank_virtual_voices<C: AudioCategory>(
         return;
     }
 
-    let capacity: Vec<usize> = router.lanes.iter().map(QueueLane::max_audible).collect();
-    let decisions = rank_voices(&candidates, &capacity);
+    capacity.clear();
+    capacity.extend(router.lanes.iter().map(QueueLane::max_audible));
+    let decisions = ranking.rank(candidates, capacity);
     let now = time.elapsed();
 
-    for ((entity, decision), (candidate, target_volume)) in
-        decisions.into_iter().zip(candidates.iter().zip(targets))
+    for (&decision, (candidate, &target_volume)) in
+        decisions.iter().zip(candidates.iter().zip(&*targets))
     {
+        let entity = candidate.entity;
         let Ok((_, mut sound, ..)) = entries.get_mut(entity) else {
             continue;
         };
@@ -2022,6 +2100,49 @@ mod tests {
     }
 
     // ==================== Pure ranking ====================
+
+    /// A reused ranking carries nothing over from a larger set ranked before.
+    #[test]
+    fn a_reused_ranking_decides_as_a_fresh_one() {
+        let capped = |id: u32, significance, audible| VoiceCandidate {
+            key: 0,
+            max_audible: Some(2),
+            ..candidate(id, significance, audible)
+        };
+        let before: Vec<_> = (0..40).map(|id| capped(id, 1.0, id % 2 == 0)).collect();
+        let after = [
+            capped(1, 0.5, false),
+            capped(2, 0.9, true),
+            capped(3, 0.1, true),
+        ];
+
+        let mut ranking = VoiceRanking::default();
+        ranking.rank(&before, &[8, 8]);
+        let reused = ranking.rank(&after, &[2]).to_vec();
+
+        let fresh: Vec<_> = rank_voices(&after, &[2])
+            .into_iter()
+            .map(|(_, decision)| decision)
+            .collect();
+        assert_eq!(reused, fresh);
+    }
+
+    /// Full ties keep input order, however many there are.
+    #[test]
+    fn full_ties_are_ranked_in_input_order() {
+        let tied: Vec<_> = (0..64)
+            .map(|id| VoiceCandidate {
+                sequence: 0,
+                ..candidate(id, 1.0, false)
+            })
+            .collect();
+        let promoted: Vec<Entity> = rank_voices(&tied, &[5])
+            .into_iter()
+            .filter(|(_, decision)| *decision == VoiceDecision::Promote)
+            .map(|(entity, _)| entity)
+            .collect();
+        assert_eq!(promoted, (0..5).map(eid).collect::<Vec<_>>());
+    }
 
     fn eid(id: u32) -> Entity {
         Entity::from_raw_u32(id).expect("test id is a valid entity index")

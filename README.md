@@ -628,6 +628,9 @@ let decisions = rank_voices(&candidates, &lane_capacity);
 // For each `VoiceDecision::Demote`: insert `FadeOutAudio::new(crossfade)`.
 ```
 
+  A host that ranks every frame keeps a `VoiceRanking` and calls `rank` on it,
+  which reuses its buffers.
+
 - `displacement_target` answers the pairwise steal-on-arrival question instead
   -- does this newcomer outrank the weakest voice it may displace? -- with an
   optional hard tier above significance:
