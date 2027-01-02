@@ -213,7 +213,7 @@ pub use virtual_queue::{
     AdmissionGate, AdmissionRejection, AdmissionRequest, AdmissionState, Audible,
     DEFAULT_DISPLACEMENT_MARGIN, DisplacementCandidate, PlayQueuedAudio, QueueLane,
     QueuePoolRouter, Retiring, StopQueuedAudio, VirtualQueueSystems, VirtualSound,
-    VirtualVoiceBudget, VirtualVoiceQueuePlugin, VoiceCandidate, VoiceDecision,
+    VirtualVoiceBudget, VirtualVoiceQueuePlugin, VoiceCandidate, VoiceDecision, VoiceRanking,
     displacement_target, rank_voices,
 };
 
