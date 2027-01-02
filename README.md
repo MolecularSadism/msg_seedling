@@ -473,6 +473,14 @@ amp(category volume x base volume x damping) x distance gain x priority weight
   amplitude it applies, so level and distance combine as they do on the audio
   thread.
 
+With `VirtualVoiceBudget::with_remaining_loudness_ranking()` (off by default), a
+playing one-shot is further weighed by its **remaining loudness**: the loudest
+moment its sample has left at the playhead, relative to the sample's loudest
+overall. A nearly silent tail ranks as quiet as it sounds, and a sound that
+peaks late keeps its full weight until the peak has passed. The curve
+(`RemainingLoudness`, RMS over 10 ms windows) is measured once per sample, the
+first time a one-shot of it is ranked while playing. Loops always weigh in full.
+
 Only entries that rank inside their budgets get a real `SamplePlayer`, and
 entries cross the line via `FadeInAudio`/`FadeOutAudio` instead of a hard cut.
 An entry nobody could hear holds no voice. `VirtualSound::with_tier` is a hard
@@ -490,8 +498,9 @@ Two budgets bound who holds a voice, and both are ranked, never first-come:
 
 Playing **loops** keep an incumbent bonus (`displacement_margin`, ~2 dB by
 default) so two loops of near-equal loudness don't trade places every frame.
-Playing **one-shots** get none, and ties go to the newer: under a cap a rapid
-stream of shots sheds old tails instead of dropping new hits.
+Playing **one-shots** get none, and ties go to the newer. With
+remaining-loudness ranking they also lose significance as they decay: under a
+cap a rapid stream of shots sheds old tails instead of dropping new hits.
 
 ### Lifecycle
 

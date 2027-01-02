@@ -19,8 +19,8 @@ use msg_seedling::virtual_queue::{
     QueueLane, QueuePoolRouter, VirtualSound, VirtualVoiceQueuePlugin,
 };
 use msg_seedling::{
-    ActiveField, AudioCategory, AudioConfig, DuckingEnvelope, SoundDamping, SoundDampingField,
-    VoiceCandidate, rank_voices,
+    ActiveField, AudioCategory, AudioConfig, DuckingEnvelope, RemainingLoudness, SoundDamping,
+    SoundDampingField, VoiceCandidate, rank_voices,
 };
 
 /// A deterministic spread of fields: centres marching along the x axis, each
@@ -244,6 +244,22 @@ fn bench_queue_frame(c: &mut Criterion) {
     group.finish();
 }
 
+/// Measuring the curve of a three-second stereo sample at 48 kHz: what the
+/// first ranked one-shot of a sample costs, once.
+fn bench_measure_remaining_loudness(c: &mut Criterion) {
+    const RATE: usize = 48_000;
+    let channel: Vec<f32> = (0..3 * RATE)
+        .map(|i| (i as f32 * 0.06).sin() / (1.0 + i as f32 / RATE as f32))
+        .collect();
+    let sample = AudioSample::new(
+        vec![channel.clone(), channel],
+        core::num::NonZeroU32::new(RATE as u32).expect("non-zero"),
+    );
+    c.bench_function("remaining_loudness/measure_3s_stereo", |b| {
+        b.iter(|| RemainingLoudness::measure(black_box(&sample)));
+    });
+}
+
 criterion_group!(
     benches,
     bench_influence,
@@ -254,5 +270,6 @@ criterion_group!(
     bench_spatial_gain,
     bench_rank_voices,
     bench_queue_frame,
+    bench_measure_remaining_loudness,
 );
 criterion_main!(benches);

@@ -36,6 +36,14 @@
 //!   [`UndampedSound`]. The ducking envelope is left out: it scales the whole
 //!   routine mix at once and only for a beat, so ranking through it would only
 //!   churn voices.
+//! - **Remaining loudness**, when
+//!   [`VirtualVoiceBudget::with_remaining_loudness_ranking`] turns it on. A
+//!   playing one-shot is further weighed by the loudest moment its sample has left at the playhead, relative to the
+//!   sample's loudest overall ([`RemainingLoudness`]). A tail ranks as quiet
+//!   as it has become; a sound that peaks late keeps its full weight until its
+//!   peak has passed. Loops always weigh in full.
+//!
+//! [`RemainingLoudness`]: crate::remaining_loudness::RemainingLoudness
 //!
 //! A [`VirtualSound::with_tier`] is a hard layer above significance: an entry
 //! of a higher tier always ranks above every entry of a lower one, however
@@ -59,9 +67,9 @@
 //! ([`VirtualVoiceBudget::displacement_margin`]): a newcomer has to be
 //! noticeably louder to take a loop's voice, which keeps two loops of near
 //! equal loudness from trading places every frame. Playing *one-shots* get no
-//! such bonus, and a tie goes to the newer one: the oldest copy is deep in its
-//! tail, the new one is its attack, so under a cap a rapid stream of shots
-//! sheds old tails rather than dropping new hits.
+//! such bonus, and a tie goes to the newer one. With remaining-loudness ranking
+//! they also lose significance as they decay, so under a cap a rapid stream of
+//! shots sheds old tails rather than dropping new hits.
 //!
 //! # Voice lifecycle
 //!
@@ -203,6 +211,7 @@ use crate::damping::{
 };
 use crate::fade::{FadeInAudio, FadeOutAudio, FadeSystems};
 use crate::messages::SpatialPosition;
+use crate::remaining_loudness::RemainingLoudnessCurves;
 use crate::traits::AudioCategory;
 
 const DEFAULT_LANE_VOICES: usize = 16;
@@ -248,6 +257,9 @@ pub struct VirtualVoiceBudget<C: AudioCategory> {
     /// demotions, and each loop demotion restarts playback from the
     /// beginning. Sanitized to `>= 1.0` (`1.0` = no hysteresis).
     pub displacement_margin: f32,
+    /// Whether a playing one-shot ranks by the loudest moment its sample has
+    /// left instead of by its full loudness. Off by default.
+    pub rank_by_remaining_loudness: bool,
     _phantom: core::marker::PhantomData<C>,
 }
 
@@ -262,6 +274,7 @@ impl<C: AudioCategory> VirtualVoiceBudget<C> {
             sample_priority: DEFAULT_SAMPLE_PRIORITY,
             max_admissions_per_frame: None,
             displacement_margin: DEFAULT_DISPLACEMENT_MARGIN,
+            rank_by_remaining_loudness: false,
             _phantom: core::marker::PhantomData,
         }
     }
@@ -298,6 +311,14 @@ impl<C: AudioCategory> VirtualVoiceBudget<C> {
     #[must_use]
     pub fn with_displacement_margin(mut self, displacement_margin: f32) -> Self {
         self.displacement_margin = sanitize_margin(displacement_margin);
+        self
+    }
+
+    /// Ranks a playing one-shot by the loudest moment its sample has left, so
+    /// a new hit takes the voice of an old tail.
+    #[must_use]
+    pub fn with_remaining_loudness_ranking(mut self) -> Self {
+        self.rank_by_remaining_loudness = true;
         self
     }
 }
@@ -363,6 +384,8 @@ struct EntryState {
     lane: Option<usize>,
     /// When the entry was admitted.
     admitted_at: Duration,
+    /// When the entry last got its voice.
+    promoted_at: Duration,
     /// Creation order; a higher number is newer.
     sequence: u64,
     /// Whether the entry has held a voice before.
@@ -577,6 +600,19 @@ impl<C: AudioCategory> VirtualSound<C> {
     #[must_use]
     pub fn lane(&self) -> Option<usize> {
         self.state.lane
+    }
+
+    /// Seconds into the sample a voiced entry has played: the sampler's own
+    /// playhead once it reports one, else the time since promotion at the
+    /// entry's pitch.
+    fn playhead_secs(&self, sampler: Option<&Sampler>, now: Duration) -> f64 {
+        sampler.and_then(Sampler::try_playhead_seconds).map_or_else(
+            || {
+                let held = now.saturating_sub(self.state.promoted_at);
+                held.as_secs_f64() * f64::from(self.pitch)
+            },
+            |playhead| playhead.0,
+        )
     }
 
     /// The admission-control slice of this entry, measured at `position`, in
@@ -869,6 +905,7 @@ impl<C: AudioCategory> Plugin for VirtualVoiceQueuePlugin<C> {
         crate::baseline::register_types(app);
         app.init_resource::<C::Config>();
         app.init_resource::<AdmissionState<C>>();
+        crate::remaining_loudness::plugin(app);
         app.insert_resource(self.budget.clone());
         app.insert_resource(self.pool_router.clone());
         app.add_message::<PlayQueuedAudio<C>>();
@@ -1590,11 +1627,14 @@ fn rank_virtual_voices<C: AudioCategory>(
     config: Res<C::Config>,
     time: Res<Time>,
     default_scale: Option<Res<DefaultSpatialScale>>,
+    samples: Option<Res<Assets<AudioSample>>>,
+    mut curves: ResMut<RemainingLoudnessCurves>,
     mut entries: Query<
         (
             Entity,
             &mut VirtualSound<C>,
             Has<Audible>,
+            Option<&Sampler>,
             Option<&Transform>,
             Option<&ChildOf>,
             Option<&SpatialScale>,
@@ -1616,6 +1656,7 @@ fn rank_virtual_voices<C: AudioCategory>(
         listener_points,
     } = &mut *buffers;
     let margin = sanitize_margin(budget.displacement_margin);
+    let now = time.elapsed();
     let default_scale = default_scale.map_or(Vec3::ONE, |scale| scale.0);
     listeners.clear();
     listeners.extend(q_listeners.iter().map(GlobalTransform::compute_transform));
@@ -1636,7 +1677,7 @@ fn rank_virtual_voices<C: AudioCategory>(
 
     candidates.clear();
     targets.clear();
-    for (entity, sound, audible, transform, child_of, scale, undamped) in &entries {
+    for (entity, sound, audible, sampler, transform, child_of, scale, undamped) in &entries {
         let Some(lane) = sound.state.lane.filter(|&lane| lane < router.lanes.len()) else {
             continue;
         };
@@ -1678,16 +1719,23 @@ fn rank_virtual_voices<C: AudioCategory>(
             }
         }
 
+        if audible {
+            if sound.looping {
+                significance *= margin;
+            } else if budget.rank_by_remaining_loudness
+                && let Some(samples) = &samples
+            {
+                let playhead = sound.playhead_secs(sampler, now);
+                significance *= curves.remaining(sound.handle.id(), playhead, samples);
+            }
+        }
+
         candidates.push(VoiceCandidate {
             entity,
             lane,
             key: sound.handle.id(),
             tier: sound.tier,
-            significance: if audible && sound.looping {
-                significance * margin
-            } else {
-                significance
-            },
+            significance,
             audible,
             eligible,
             max_audible: sound.max_audible,
@@ -1702,7 +1750,6 @@ fn rank_virtual_voices<C: AudioCategory>(
     capacity.clear();
     capacity.extend(router.lanes.iter().map(QueueLane::max_audible));
     let decisions = ranking.rank(candidates, capacity);
-    let now = time.elapsed();
 
     for (&decision, (candidate, &target_volume)) in
         decisions.iter().zip(candidates.iter().zip(&*targets))
@@ -1727,6 +1774,7 @@ fn rank_virtual_voices<C: AudioCategory>(
                     &router.lanes[candidate.lane],
                 );
                 sound.state.promoted = true;
+                sound.state.promoted_at = now;
             }
             VoiceDecision::Demote => {
                 demote(&mut commands, entity, sound.looping, budget.crossfade);
@@ -2608,6 +2656,121 @@ mod tests {
             app.world().get::<Retiring>(oldest).is_some(),
             "the old tail goes"
         );
+    }
+
+    /// Loads a sample that holds `level` for `secs` after a full-scale tenth of
+    /// a second.
+    fn decaying(app: &mut App, level: f32, secs: f32) -> Handle<AudioSample> {
+        const RATE: u32 = 1000;
+        let mut data = vec![1.0; RATE as usize / 10];
+        data.extend(core::iter::repeat_n(level, (secs * RATE as f32) as usize));
+        app.world_mut()
+            .resource_mut::<Assets<AudioSample>>()
+            .add(AudioSample::new(
+                vec![data],
+                core::num::NonZeroU32::new(RATE).unwrap(),
+            ))
+    }
+
+    fn decaying_app(voices: usize, level: f32) -> (App, Handle<AudioSample>) {
+        decaying_app_with(
+            voices,
+            level,
+            VirtualVoiceBudget::new().with_remaining_loudness_ranking(),
+        )
+    }
+
+    fn decaying_app_with(
+        voices: usize,
+        level: f32,
+        budget: VirtualVoiceBudget<TestSound>,
+    ) -> (App, Handle<AudioSample>) {
+        let mut app = queue_app(voices, budget.with_max_wait(Duration::ZERO));
+        app.init_resource::<Assets<AudioSample>>();
+        let handle = decaying(&mut app, level, 2.0);
+        (app, handle)
+    }
+
+    #[test]
+    fn a_quieter_hit_takes_the_voice_of_a_decayed_louder_one() {
+        let (mut app, handle) = decaying_app(8, 0.1);
+        let hit = |volume| {
+            VirtualSound::new(handle.clone(), TestSound::Sfx)
+                .with_volume(volume)
+                .with_max_audible(1)
+        };
+        let loud = spawn(&mut app, hit(1.0));
+        app.update_n(1);
+        let early = spawn(&mut app, hit(0.8));
+        app.update_n(1);
+        assert!(audible(&app, loud), "the attack still outranks it");
+        assert!(app.world().get_entity(early).is_err());
+
+        app.update_n(20);
+        let late = spawn(&mut app, hit(0.8));
+        app.update_n(1);
+        assert!(audible(&app, late), "the tail does not");
+        assert!(app.world().get::<Retiring>(loud).is_some());
+    }
+
+    #[test]
+    fn a_tail_keeps_its_rank_unless_the_ranking_is_turned_on() {
+        let (mut app, handle) = decaying_app_with(8, 0.1, VirtualVoiceBudget::new());
+        let hit = |volume| {
+            VirtualSound::new(handle.clone(), TestSound::Sfx)
+                .with_volume(volume)
+                .with_max_audible(1)
+        };
+        let loud = spawn(&mut app, hit(1.0));
+        app.update_n(20);
+        spawn(&mut app, hit(0.8));
+        app.update_n(1);
+        assert!(audible(&app, loud));
+        assert!(
+            app.world().resource::<RemainingLoudnessCurves>().is_empty(),
+            "nothing is measured"
+        );
+    }
+
+    #[test]
+    fn pitch_moves_a_voice_through_its_curve() {
+        let (mut app, handle) = decaying_app(8, 0.1);
+        let slow = spawn(
+            &mut app,
+            VirtualSound::new(handle.clone(), TestSound::Sfx)
+                .with_pitch(0.1)
+                .with_max_audible(1),
+        );
+        app.update_n(20);
+        let quieter = spawn(
+            &mut app,
+            VirtualSound::new(handle, TestSound::Sfx)
+                .with_volume(0.8)
+                .with_max_audible(1),
+        );
+        app.update_n(1);
+        assert!(audible(&app, slow), "still in its stretched attack");
+        assert!(app.world().get_entity(quieter).is_err());
+    }
+
+    #[test]
+    fn a_loop_does_not_lose_rank_as_it_plays() {
+        let (mut app, handle) = decaying_app(8, 0.1);
+        let looped = spawn(
+            &mut app,
+            VirtualSound::new(handle.clone(), TestSound::Sfx)
+                .looping()
+                .with_max_audible(1),
+        );
+        app.update_n(20);
+        spawn(
+            &mut app,
+            VirtualSound::new(handle, TestSound::Sfx)
+                .with_volume(0.8)
+                .with_max_audible(1),
+        );
+        app.update_n(1);
+        assert!(audible(&app, looped));
     }
 
     #[test]

@@ -187,6 +187,7 @@ pub mod mix_fade;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod null_backend;
 mod randomization;
+pub mod remaining_loudness;
 #[cfg(test)]
 mod tests;
 mod traits;
@@ -208,6 +209,7 @@ pub use mix_fade::{FadeMix, MixFadePlugin, MixFadeState, MixLevel, fade_target};
 #[cfg(not(target_arch = "wasm32"))]
 pub use null_backend::{NullBackendConfig, NullBackendPlugin, NullFallbackPlugin, NullOutputMeter};
 pub use randomization::{DefaultRandomization, Randomization};
+pub use remaining_loudness::{RemainingLoudness, RemainingLoudnessCurves};
 pub use traits::{AudioCategory, AudioConfig};
 pub use virtual_queue::{
     AdmissionGate, AdmissionRejection, AdmissionRequest, AdmissionState, Audible,
