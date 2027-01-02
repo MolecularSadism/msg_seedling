@@ -590,6 +590,11 @@ writer.write(
 );
 ```
 
+A repeat interval on its own lets a pebble silence the wall that falls right
+after it. `VirtualVoiceBudget::with_louder_repeat_margin(2.5)` lets a one-shot
+that reaches the listener at 2.5 times the amplitude (8 dB) of the last admitted
+copy pass early; passing restarts the interval. Off unless set.
+
 A spatial entry whose parent was spawned this frame has no propagated
 transform yet; its position counts as unknown, which is never culled and ranks
 at full distance gain.

@@ -79,7 +79,9 @@
 //! [`PlayQueuedAudio`] for a fire-and-forget sound.
 //!
 //! - **Admission.** A one-shot passes [`AdmissionGate`]'s controls on its first
-//!   frame or is despawned; a loop is always admitted — it simply waits
+//!   frame or is despawned; with
+//!   [`VirtualVoiceBudget::with_louder_repeat_margin`], a clearly louder one
+//!   passes its repeat interval early. A loop is always admitted — it simply waits
 //!   until it ranks.
 //! - **Promotion.** The entry gains a `SamplePlayer` routed into its lane's
 //!   pool, carrying the bare `C` component, [`BaseVolume`] and [`BasePitch`],
@@ -260,6 +262,11 @@ pub struct VirtualVoiceBudget<C: AudioCategory> {
     /// Whether a playing one-shot ranks by the loudest moment its sample has
     /// left instead of by its full loudness. Off by default.
     pub rank_by_remaining_loudness: bool,
+    /// How many times the amplitude of the last admitted copy a one-shot has
+    /// to reach the listener with to pass inside its
+    /// [`VirtualSound::with_min_repeat_interval`]; passing restarts the
+    /// interval. `None` (the default) lets nothing pass early.
+    pub louder_repeat_margin: Option<f32>,
     _phantom: core::marker::PhantomData<C>,
 }
 
@@ -275,6 +282,7 @@ impl<C: AudioCategory> VirtualVoiceBudget<C> {
             max_admissions_per_frame: None,
             displacement_margin: DEFAULT_DISPLACEMENT_MARGIN,
             rank_by_remaining_loudness: false,
+            louder_repeat_margin: None,
             _phantom: core::marker::PhantomData,
         }
     }
@@ -319,6 +327,14 @@ impl<C: AudioCategory> VirtualVoiceBudget<C> {
     #[must_use]
     pub fn with_remaining_loudness_ranking(mut self) -> Self {
         self.rank_by_remaining_loudness = true;
+        self
+    }
+
+    /// Lets a one-shot `margin` times as loud as the last admitted copy pass
+    /// inside its repeat interval, sanitized to `>= 1.0`.
+    #[must_use]
+    pub fn with_louder_repeat_margin(mut self, margin: f32) -> Self {
+        self.louder_repeat_margin = Some(sanitize_margin(margin));
         self
     }
 }
@@ -945,9 +961,16 @@ impl<C: AudioCategory> Plugin for VirtualVoiceQueuePlugin<C> {
 /// to ever block a request again — are pruned before recording more.
 #[derive(Resource)]
 pub struct AdmissionState<M = (), K = AssetId<AudioSample>> {
-    last_admitted: bevy::platform::collections::HashMap<K, Duration>,
+    last_admitted: bevy::platform::collections::HashMap<K, LastAdmission>,
     longest_interval: Duration,
     _phantom: core::marker::PhantomData<M>,
+}
+
+/// The latest admission of one key.
+#[derive(Clone, Copy, Debug)]
+struct LastAdmission {
+    at: Duration,
+    loudness: Option<f32>,
 }
 
 impl<M, K> Default for AdmissionState<M, K> {
@@ -963,16 +986,17 @@ impl<M, K> Default for AdmissionState<M, K> {
 impl<M, K: Eq + Hash + Clone> AdmissionState<M, K> {
     const PRUNE_THRESHOLD: usize = 64;
 
-    fn record(&mut self, id: K, now: Duration, interval: Duration) {
+    fn record(&mut self, id: K, now: Duration, interval: Duration, loudness: Option<f32>) {
         self.longest_interval = self.longest_interval.max(interval);
         if self.last_admitted.len() >= Self::PRUNE_THRESHOLD
             && !self.last_admitted.contains_key(&id)
         {
             let horizon = self.longest_interval;
             self.last_admitted
-                .retain(|_, last| now.saturating_sub(*last) < horizon);
+                .retain(|_, last| now.saturating_sub(last.at) < horizon);
         }
-        self.last_admitted.insert(id, now);
+        self.last_admitted
+            .insert(id, LastAdmission { at: now, loudness });
     }
 }
 
@@ -1075,7 +1099,8 @@ pub enum AdmissionRejection {
     /// entries (same-frame admissions included).
     ConcurrentCap,
     /// This key was last admitted less than
-    /// [`AdmissionRequest::min_repeat_interval`] ago.
+    /// [`AdmissionRequest::min_repeat_interval`] ago, and the request is not
+    /// louder by [`AdmissionGate::with_louder_repeat_margin`].
     RepeatTooSoon,
     /// The request's position is farther than
     /// [`AdmissionRequest::max_distance`] from the nearest listener.
@@ -1094,6 +1119,7 @@ pub enum AdmissionRejection {
 pub struct AdmissionGate<'a, M = (), K: Eq + Hash + Clone = AssetId<AudioSample>> {
     state: &'a mut AdmissionState<M, K>,
     frame_budget: Option<usize>,
+    louder_repeat_margin: Option<f32>,
     now: Duration,
     admitted: usize,
     admitted_per_key: bevy::platform::collections::HashMap<K, usize>,
@@ -1113,9 +1139,31 @@ impl<'a, M, K: Eq + Hash + Clone> AdmissionGate<'a, M, K> {
         Self {
             state,
             frame_budget,
+            louder_repeat_margin: None,
             now,
             admitted: 0,
             admitted_per_key: Default::default(),
+        }
+    }
+
+    /// Lets a request passed to [`Self::try_admit_at`] through inside its
+    /// repeat interval when it is at least `margin` times as loud as the key's
+    /// last admission, which restarts the interval at the louder level. `None`
+    /// lets nothing pass early. See
+    /// [`VirtualVoiceBudget::louder_repeat_margin`].
+    #[must_use]
+    pub fn with_louder_repeat_margin(mut self, margin: Option<f32>) -> Self {
+        self.louder_repeat_margin = margin.map(sanitize_margin);
+        self
+    }
+
+    /// Whether `loudness` clearly exceeds the key's last admission.
+    fn is_clearly_louder(&self, loudness: Option<f32>, last: LastAdmission) -> bool {
+        match (self.louder_repeat_margin, loudness, last.loudness) {
+            (Some(margin), Some(loudness), Some(last)) => {
+                loudness > last && loudness >= last * margin
+            }
+            _ => false,
         }
     }
 
@@ -1143,6 +1191,30 @@ impl<'a, M, K: Eq + Hash + Clone> AdmissionGate<'a, M, K> {
         live_count: impl FnOnce() -> usize,
         nearest_listener_distance: impl FnOnce(Vec2) -> Option<f32>,
     ) -> Result<(), AdmissionRejection> {
+        self.admit(request, None, live_count, nearest_listener_distance)
+    }
+
+    /// [`Self::try_admit`] for a request that would reach the listener with
+    /// the amplitude `loudness`, which
+    /// [`Self::with_louder_repeat_margin`] compares.
+    pub fn try_admit_at(
+        &mut self,
+        request: &AdmissionRequest<K>,
+        loudness: f32,
+        live_count: impl FnOnce() -> usize,
+        nearest_listener_distance: impl FnOnce(Vec2) -> Option<f32>,
+    ) -> Result<(), AdmissionRejection> {
+        let loudness = Some(sanitize_weight(loudness));
+        self.admit(request, loudness, live_count, nearest_listener_distance)
+    }
+
+    fn admit(
+        &mut self,
+        request: &AdmissionRequest<K>,
+        loudness: Option<f32>,
+        live_count: impl FnOnce() -> usize,
+        nearest_listener_distance: impl FnOnce(Vec2) -> Option<f32>,
+    ) -> Result<(), AdmissionRejection> {
         if let Some(cap) = self.frame_budget
             && self.admitted >= cap
         {
@@ -1166,7 +1238,8 @@ impl<'a, M, K: Eq + Hash + Clone> AdmissionGate<'a, M, K> {
         }
         if let Some(interval) = request.min_repeat_interval
             && let Some(&last) = self.state.last_admitted.get(&request.key)
-            && self.now.saturating_sub(last) < interval
+            && self.now.saturating_sub(last.at) < interval
+            && !self.is_clearly_louder(loudness, last)
         {
             return Err(AdmissionRejection::RepeatTooSoon);
         }
@@ -1183,7 +1256,8 @@ impl<'a, M, K: Eq + Hash + Clone> AdmissionGate<'a, M, K> {
             .entry(request.key.clone())
             .or_insert(0) += 1;
         if let Some(interval) = request.min_repeat_interval {
-            self.state.record(request.key.clone(), self.now, interval);
+            self.state
+                .record(request.key.clone(), self.now, interval, loudness);
         }
         Ok(())
     }
@@ -1366,6 +1440,49 @@ fn world_position(
     }
 }
 
+/// One frame's listeners and damping fields, which a sound's loudness is
+/// measured against.
+struct Hearing<'a> {
+    listeners: &'a [Transform],
+    fields: &'a [ActiveField<'a>],
+}
+
+impl Hearing<'_> {
+    /// The amplitude `sound` reaches the listener with at its loudest, times
+    /// its priority weight. `position` is `None` for a flat sound or one not
+    /// placed yet, `scale` the sound's spatial scale.
+    fn significance<C: AudioCategory>(
+        &self,
+        sound: &VirtualSound<C>,
+        target_volume: f32,
+        position: Option<Vec3>,
+        scale: Vec3,
+        undamped: bool,
+        lane: &QueueLane,
+    ) -> f32 {
+        let damping = if !self.fields.is_empty() && sound.category.is_dampable() && !undamped {
+            match position {
+                Some(position) => SoundDamping::resolve(self.fields, position.truncate()).volume,
+                None => SoundDamping::resolve_positionless(self.fields).volume,
+            }
+        } else {
+            1.0
+        };
+        // The level the voice's volume node is written to, mapped to the
+        // amplitude firewheel applies for it.
+        let significance =
+            Volume::Linear(sanitize_weight(target_volume * damping)).amp() * sound.priority;
+        let gain = position
+            .zip(lane.spatial_node())
+            .and_then(|(position, node)| {
+                nearest_listener_distance(position, self.listeners, scale)
+                    .map(|distance| spatial_gain(node, distance))
+            })
+            .unwrap_or(1.0);
+        significance * gain
+    }
+}
+
 /// Admits every entry new this frame: the router picks its lane, and a
 /// one-shot passes the [`AdmissionGate`] or is despawned. Loops are always
 /// admitted — a loop that does not rank simply waits.
@@ -1377,6 +1494,8 @@ fn admit_virtual_sounds<C: AudioCategory>(
     time: Res<Time>,
     budget: Res<VirtualVoiceBudget<C>>,
     router: Res<QueuePoolRouter<C>>,
+    config: Res<C::Config>,
+    default_scale: Option<Res<DefaultSpatialScale>>,
     mut admission: ResMut<AdmissionState<C>>,
     mut entries: Query<(
         Entity,
@@ -1384,9 +1503,12 @@ fn admit_virtual_sounds<C: AudioCategory>(
         Option<&Transform>,
         Option<&ChildOf>,
         Has<Retiring>,
+        Option<&SpatialScale>,
+        Has<UndampedSound>,
     )>,
     parents: Query<Ref<GlobalTransform>>,
     q_listeners: Query<&GlobalTransform, With<SpatialListener2D>>,
+    q_fields: Query<(&GlobalTransform, &SoundDampingField)>,
     mut pending: Local<Vec<(Entity, i32, u64)>>,
     mut live: Local<HashMap<AssetId<AudioSample>, usize>>,
 ) {
@@ -1402,21 +1524,40 @@ fn admit_virtual_sounds<C: AudioCategory>(
     }
     pending.sort_by(|a, b| b.1.cmp(&a.1).then(a.2.cmp(&b.2)));
     live.clear();
-    for (_, sound, _, _, retiring) in &entries {
+    for (_, sound, _, _, retiring, ..) in &entries {
         if sound.state.lane.is_some() && !retiring {
             *live.entry(sound.handle.id()).or_default() += 1;
         }
     }
 
     let now = time.elapsed();
-    let listeners: Vec<Vec2> = q_listeners
+    let listeners: Vec<Transform> = q_listeners
         .iter()
-        .map(|transform| transform.translation().truncate())
+        .map(GlobalTransform::compute_transform)
         .collect();
-    let mut gate = AdmissionGate::new(&mut admission, budget.max_admissions_per_frame, now);
+    let listener_points: Vec<Vec2> = listeners
+        .iter()
+        .map(|listener| listener.translation.truncate())
+        .collect();
+    let default_scale = default_scale.map_or(Vec3::ONE, |scale| scale.0);
+    let fields: Vec<ActiveField> = q_fields
+        .iter()
+        .filter(|(_, field)| budget.louder_repeat_margin.is_some() && field.radius > 0.0)
+        .map(|(transform, field)| {
+            let centre = transform.translation().truncate();
+            ActiveField::new(centre, field, nearest_listener(&listener_points, centre))
+        })
+        .collect();
+    let hearing = Hearing {
+        listeners: &listeners,
+        fields: &fields,
+    };
+    let mut gate = AdmissionGate::new(&mut admission, budget.max_admissions_per_frame, now)
+        .with_louder_repeat_margin(budget.louder_repeat_margin);
 
     for (entity, _, _) in pending.drain(..) {
-        let Ok((_, mut sound, transform, child_of, _)) = entries.get_mut(entity) else {
+        let Ok((_, mut sound, transform, child_of, _, scale, undamped)) = entries.get_mut(entity)
+        else {
             continue;
         };
         let lane = (router.select)(&sound);
@@ -1431,16 +1572,29 @@ fn admit_virtual_sounds<C: AudioCategory>(
 
         if !sound.looping {
             let position = if sound.spatial {
-                world_position(transform, child_of, &parents).map(Vec3::truncate)
+                world_position(transform, child_of, &parents)
             } else {
                 None
             };
-            let request = sound.admission_request(position);
-            let admitted = gate.try_admit(
+            let request = sound.admission_request(position.map(Vec3::truncate));
+            let compared =
+                budget.louder_repeat_margin.is_some() && request.min_repeat_interval.is_some();
+            let loudness = compared.then(|| {
+                hearing.significance(
+                    &sound,
+                    sanitize_weight(sound.category.volume(&config) * sound.base_volume),
+                    position,
+                    scale.map_or(default_scale, |scale| scale.0),
+                    undamped,
+                    &router.lanes[lane],
+                )
+            });
+            let admitted = gate.admit(
                 &request,
+                loudness,
                 || live.get(&request.key).copied().unwrap_or(0),
                 |position| {
-                    listeners
+                    listener_points
                         .iter()
                         .map(|listener| listener.distance(position))
                         .min_by(f32::total_cmp)
@@ -1675,6 +1829,11 @@ fn rank_virtual_voices<C: AudioCategory>(
         })
         .collect();
 
+    let hearing = Hearing {
+        listeners,
+        fields: &fields,
+    };
+
     candidates.clear();
     targets.clear();
     for (entity, sound, audible, sampler, transform, child_of, scale, undamped) in &entries {
@@ -1688,35 +1847,25 @@ fn rank_virtual_voices<C: AudioCategory>(
             None
         };
 
-        let damping = if !fields.is_empty() && sound.category.is_dampable() && !undamped {
-            match position {
-                Some(position) => SoundDamping::resolve(&fields, position.truncate()).volume,
-                None => SoundDamping::resolve_positionless(&fields).volume,
-            }
-        } else {
-            1.0
-        };
-        // The level the voice's volume node is written to, mapped to the
-        // amplitude firewheel actually applies for it.
-        let mut significance =
-            Volume::Linear(sanitize_weight(target_volume * damping)).amp() * sound.priority;
+        let mut significance = hearing.significance(
+            sound,
+            target_volume,
+            position,
+            scale.map_or(default_scale, |scale| scale.0),
+            undamped,
+            &router.lanes[lane],
+        );
 
         let mut eligible = true;
-        if let Some(position) = position {
-            if let Some(node) = router.lanes[lane].spatial_node() {
-                let scale = scale.map_or(default_scale, |scale| scale.0);
-                if let Some(distance) = nearest_listener_distance(position, listeners, scale) {
-                    significance *= spatial_gain(node, distance);
-                }
-            }
-            if let Some(max_distance) = sound.max_distance {
-                let point = position.truncate();
-                let nearest = listener_points
-                    .iter()
-                    .map(|listener| listener.distance(point))
-                    .min_by(f32::total_cmp);
-                eligible = nearest.is_none_or(|distance| distance <= max_distance);
-            }
+        if let Some(position) = position
+            && let Some(max_distance) = sound.max_distance
+        {
+            let point = position.truncate();
+            let nearest = listener_points
+                .iter()
+                .map(|listener| listener.distance(point))
+                .min_by(f32::total_cmp);
+            eligible = nearest.is_none_or(|distance| distance <= max_distance);
         }
 
         if audible {
@@ -3268,6 +3417,43 @@ mod tests {
     }
 
     #[test]
+    fn a_clearly_louder_repeat_passes_the_interval_and_restarts_it() {
+        let mut app = queue_app(0, waiting().with_louder_repeat_margin(2.0));
+        let request = |volume| {
+            sound(1)
+                .with_volume(volume)
+                .with_min_repeat_interval(Duration::from_secs(10))
+        };
+        play(&mut app, request(0.5));
+        play(&mut app, request(0.55));
+        app.update_n(1);
+        assert_eq!(entry_count(&mut app), 1, "a little louder waits its turn");
+
+        play(&mut app, request(1.0));
+        play(&mut app, request(1.0));
+        app.update_n(1);
+        assert_eq!(
+            entry_count(&mut app),
+            2,
+            "one clearly louder repeat passes, the next is measured against it"
+        );
+    }
+
+    #[test]
+    fn a_nearer_repeat_counts_as_louder() {
+        let mut app = queue_app(0, waiting().with_louder_repeat_margin(2.0));
+        listener_at(&mut app, Vec2::ZERO);
+        let request = |x| {
+            PlayQueuedAudio::new(sound(1).with_min_repeat_interval(Duration::from_secs(10)))
+                .at(Vec2::new(x, 0.0))
+        };
+        app.world_mut().write_message(request(500.0));
+        app.world_mut().write_message(request(0.0));
+        app.update_n(1);
+        assert_eq!(entry_count(&mut app), 2);
+    }
+
+    #[test]
     fn max_distance_culls_far_one_shots_when_a_listener_exists() {
         let mut app = queue_app(0, waiting());
         listener_at(&mut app, Vec2::ZERO);
@@ -3592,6 +3778,43 @@ mod tests {
         );
         let mut gate = AdmissionGate::new(&mut state, None, Duration::from_millis(150));
         assert_eq!(admit(&mut gate, &spaced), Ok(()));
+    }
+
+    #[test]
+    fn gate_passes_a_louder_repeat_only_when_told_to() {
+        let request = |loudness| {
+            (
+                AdmissionRequest::new(handle(1).id())
+                    .with_min_repeat_interval(Duration::from_millis(100)),
+                loudness,
+            )
+        };
+        let admit = |gate: &mut AdmissionGate<'_, TestSound>, request: &(_, f32)| {
+            gate.try_admit_at(&request.0, request.1, || 0, |_| None)
+        };
+        let mut state = AdmissionState::<TestSound>::default();
+        let mut strict = AdmissionGate::new(&mut state, None, Duration::ZERO);
+        assert_eq!(admit(&mut strict, &request(0.1)), Ok(()));
+        assert_eq!(
+            admit(&mut strict, &request(1.0)),
+            Err(AdmissionRejection::RepeatTooSoon)
+        );
+
+        let mut gate = AdmissionGate::new(&mut state, None, Duration::from_millis(50))
+            .with_louder_repeat_margin(Some(2.0));
+        assert_eq!(
+            admit(&mut gate, &request(0.15)),
+            Err(AdmissionRejection::RepeatTooSoon)
+        );
+        assert_eq!(admit(&mut gate, &request(0.2)), Ok(()));
+
+        // The louder one restarted the interval: 100 ms after the first is too soon.
+        let mut gate = AdmissionGate::new(&mut state, None, Duration::from_millis(120))
+            .with_louder_repeat_margin(Some(2.0));
+        assert_eq!(
+            admit(&mut gate, &request(0.2)),
+            Err(AdmissionRejection::RepeatTooSoon)
+        );
     }
 
     #[test]
