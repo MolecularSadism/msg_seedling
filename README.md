@@ -22,7 +22,7 @@ the `2d`, `3d` and `ui` feature groups, and nothing here plays through it.
 
 ```toml
 [dependencies]
-msg_seedling = "0.8"
+msg_seedling = "0.7"
 bevy_seedling = "0.8"
 bevy = { version = "0.19", default-features = false, features = [
     "2d_bevy_render", "default_app", "picking", "scene",
@@ -473,7 +473,8 @@ amp(category volume x base volume x damping) x distance gain x priority weight
   amplitude it applies, so level and distance combine as they do on the audio
   thread.
 
-A playing one-shot is further weighed by its **remaining loudness**: the loudest
+With `VirtualVoiceBudget::with_remaining_loudness_ranking()` (off by default), a
+playing one-shot is further weighed by its **remaining loudness**: the loudest
 moment its sample has left at the playhead, relative to the sample's loudest
 overall. A nearly silent tail ranks as quiet as it sounds, and a sound that
 peaks late keeps its full weight until the peak has passed. The curve
@@ -497,9 +498,9 @@ Two budgets bound who holds a voice, and both are ranked, never first-come:
 
 Playing **loops** keep an incumbent bonus (`displacement_margin`, ~2 dB by
 default) so two loops of near-equal loudness don't trade places every frame.
-Playing **one-shots** get none, lose significance as they decay, and ties go to
-the newer: under a cap a rapid stream of shots sheds old tails instead of
-dropping new hits.
+Playing **one-shots** get none, and ties go to the newer. With
+remaining-loudness ranking they also lose significance as they decay: under a
+cap a rapid stream of shots sheds old tails instead of dropping new hits.
 
 ### Lifecycle
 
@@ -589,11 +590,6 @@ writer.write(
 );
 ```
 
-A repeat interval on its own lets a pebble silence the wall that falls right
-after it. `VirtualVoiceBudget::with_louder_repeat_margin(2.5)` lets a one-shot
-that reaches the listener at 2.5 times the amplitude (8 dB) of the last admitted
-copy pass early; passing restarts the interval. Off unless set.
-
 A spatial entry whose parent was spawned this frame has no propagated
 transform yet; its position counts as unknown, which is never culled and ranks
 at full distance gain.
@@ -640,6 +636,9 @@ let decisions = rank_voices(&candidates, &lane_capacity);
 // chain (+ `FadeInAudio` if it should fade in).
 // For each `VoiceDecision::Demote`: insert `FadeOutAudio::new(crossfade)`.
 ```
+
+  A host that ranks every frame keeps a `VoiceRanking` and calls `rank` on it,
+  which reuses its buffers.
 
 - `displacement_target` answers the pairwise steal-on-arrival question instead
   -- does this newcomer outrank the weakest voice it may displace? -- with an
@@ -756,7 +755,6 @@ Queue" above).
 
 | msg_seedling | bevy_seedling | Bevy |
 |-------------|---------------|------|
-| 0.8         | 0.8           | 0.19 |
 | 0.7         | 0.8           | 0.19 |
 | 0.6         | 0.7           | 0.18 |
 | 0.5         | 0.7           | 0.18 |

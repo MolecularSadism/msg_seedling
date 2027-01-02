@@ -4,19 +4,23 @@
 //! comparable across runs and commits. These cover the pure functions the
 //! per-frame systems call: field influence, multi-field resolution (including
 //! the geometric cutoff/speed interpolation), the ducking envelope tick, the
-//! game-side distance model, and the virtual queue's whole-set ranking.
+//! game-side distance model, and the virtual queue's whole-set ranking. `queue_frame` runs the
+//! queue's systems themselves.
 
 use std::hint::black_box;
 
-use bevy::math::Vec2;
-use bevy::prelude::Entity;
-use bevy_seedling::prelude::SpatialBasicNode;
+use bevy::asset::uuid::Uuid;
+use bevy::prelude::*;
+use bevy_seedling::prelude::{DefaultPool, SpatialBasicNode};
 use bevy_seedling::sample::AudioSample;
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use msg_seedling::attenuation::spatial_gain;
+use msg_seedling::virtual_queue::{
+    QueueLane, QueuePoolRouter, VirtualSound, VirtualVoiceQueuePlugin,
+};
 use msg_seedling::{
-    ActiveField, DuckingEnvelope, RemainingLoudness, SoundDamping, SoundDampingField,
-    VoiceCandidate, rank_voices,
+    ActiveField, AudioCategory, AudioConfig, DuckingEnvelope, RemainingLoudness, SoundDamping,
+    SoundDampingField, VoiceCandidate, rank_voices,
 };
 
 /// A deterministic spread of fields: centres marching along the x axis, each
@@ -185,6 +189,61 @@ fn bench_rank_voices(c: &mut Criterion) {
     group.finish();
 }
 
+#[derive(Component, Clone, Copy, Default, Debug, PartialEq, Eq, Hash, Reflect)]
+#[reflect(Component)]
+struct Effects;
+
+#[derive(Resource, Clone, Default, Reflect)]
+#[reflect(Resource)]
+struct FullVolume;
+
+impl AudioConfig for FullVolume {
+    fn master_volume(&self) -> f32 {
+        1.0
+    }
+}
+
+impl AudioCategory for Effects {
+    type Config = FullVolume;
+    fn volume(&self, _: &Self::Config) -> f32 {
+        1.0
+    }
+}
+
+/// A frame of the whole queue over `count` admitted loops that already hold their voices or wait
+/// for one: no sound starts or ends, as in most frames of play.
+fn bench_queue_frame(c: &mut Criterion) {
+    let mut group = c.benchmark_group("queue_frame");
+    for count in [16u32, 64, 256] {
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            VirtualVoiceQueuePlugin::<Effects>::new().with_pool_router(QueuePoolRouter::new(
+                vec![QueueLane::new(DefaultPool, 32)],
+                |_| 0,
+            )),
+        ));
+        for i in 0..count {
+            let sample: Handle<AudioSample> = Handle::Uuid(
+                Uuid::from_u128(u128::from(i % 12) + 1),
+                core::marker::PhantomData,
+            );
+            app.world_mut().spawn(
+                VirtualSound::new(sample, Effects)
+                    .looping()
+                    .with_max_audible(5),
+            );
+        }
+        for _ in 0..4 {
+            app.update();
+        }
+        group.bench_function(BenchmarkId::from_parameter(count), |b| {
+            b.iter(|| app.update());
+        });
+    }
+    group.finish();
+}
+
 /// Measuring the curve of a three-second stereo sample at 48 kHz: what the
 /// first ranked one-shot of a sample costs, once.
 fn bench_measure_remaining_loudness(c: &mut Criterion) {
@@ -210,6 +269,7 @@ criterion_group!(
     bench_duck_tick,
     bench_spatial_gain,
     bench_rank_voices,
+    bench_queue_frame,
     bench_measure_remaining_loudness,
 );
 criterion_main!(benches);
